@@ -108,7 +108,8 @@ refundguard/           package
 policies/              policy packs (the content moat seed)
 demo/                  canned scenarios
 tests/                 68 tests, stdlib unittest
-docs/                  policy spec, validation kit, deployment port, security, launch
+docs/                  policy spec, validation kit, deployment port, security, launch,
+                       decision records (docs/decisions/)
 ```
 
 ## Security notes (read before showing a customer)
@@ -135,5 +136,7 @@ docs/                  policy spec, validation kit, deployment port, security, l
 Parked as a venture until validated. The next 90 days are **10 conversations, not 10
 commits** â€” see `docs/VALIDATION.md`. If two of ten can name a dated, funded,
 blocked autonomy project, unpark. If not, keep it parked and keep the receipt.
-Launch stages (shadow mode first) are in `docs/LAUNCH.md`.
+Launch stages (shadow mode first) are in `docs/LAUNCH.md`. The reasoning behind each
+architectural choice, including the alternatives that were rejected, is in
+`docs/decisions/`.
 

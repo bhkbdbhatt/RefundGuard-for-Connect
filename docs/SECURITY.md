@@ -9,7 +9,7 @@ refund gate touches real money.
 | Asset | Where it lives | Why it matters |
 |---|---|---|
 | Refund decisions | `var/audit.jsonl`, in-memory ledger | The evidence trail; the product |
-| Approval tokens | HMAC over `request_id:expiry`, server secret | Authorize money movement |
+| Approval tokens | HMAC over `approval_id:expiry`, server secret | Authorize money movement |
 | Customer profile | Refund event payload + audit records | PII (tenure, disputes, sentiment, contact id) |
 | Policy pack | `policies/*.json` | Defines the loss envelope |
 
