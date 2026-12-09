@@ -49,7 +49,7 @@ python -m refundguard serve
 
 # 3. Verify an audit log at any time
 python -m refundguard verify
-python -m refundguard verify --audit var/audit.jsonl
+python -m refundguard --audit var/audit.jsonl verify
 
 # 4. Run the tests
 python -m unittest discover -s tests -t . -v
