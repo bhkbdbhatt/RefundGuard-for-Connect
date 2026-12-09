@@ -100,6 +100,27 @@ class ApprovalStoreTests(unittest.TestCase):
         types = [r["type"] for r in self.store.audit.records()]
         self.assertEqual(types, ["approval_requested", "approval_resolved"])
 
+    def test_approval_carries_risk_breakdown(self):
+        self.assertIsInstance(self.approval.risk_multiplier, float)
+        self.assertIsInstance(self.approval.risk_factors, list)
+
+    def test_counts_exclude_expired_from_pending(self):
+        self.store.create_approval(new_approval(self.decision, "cus-2", SECRET, ttl=-5))
+        self.assertEqual(len(self.store.list_pending()), 1)
+        counts = self.store.counts()
+        self.assertEqual(counts["pending"], 1)
+        self.assertEqual(counts["expired"], 1)
+        self.assertEqual(counts["approvals"], 2)
+
+    def test_counts_track_resolution_and_latency(self):
+        self.store.resolve(
+            self.approval.approval_id, "REJECTED", "sup-1", self.approval.token
+        )
+        counts = self.store.counts()
+        self.assertEqual(counts["pending"], 0)
+        self.assertEqual(counts["rejected"], 1)
+        self.assertIsNotNone(counts["median_approval_seconds"])
+
 
 class SlackParseTests(unittest.TestCase):
     def test_parse_approve(self):

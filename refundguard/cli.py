@@ -2,6 +2,7 @@ import json
 import os
 import sys
 import time
+import uuid
 from pathlib import Path
 
 from .audit import AuditLog
@@ -36,11 +37,16 @@ def cmd_demo(args) -> int:
 
     print(f"{'scenario':28} {'amount':>10} {'exp.loss':>10}  {'verb':8} decision")
     print("-" * 84)
+    # Run-scoped request ids: the store replays the audit on start, so reusing the
+    # canned ids would make every later run an idempotent replay instead of a demo.
+    run_id = uuid.uuid4().hex[:6]
     for item in scenarios:
+        refund = dict(item["refund"])
+        refund["request_id"] = f"{refund.get('request_id', 'req')}-{run_id}"
         event = {
             "contact_id": item["contact_id"],
             "customer": item["customer"],
-            "refund": dict(item["refund"]),
+            "refund": refund,
         }
         result = process(event, ctx)
         print(

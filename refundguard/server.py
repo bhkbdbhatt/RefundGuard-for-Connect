@@ -17,10 +17,21 @@ from urllib.parse import parse_qs, urlparse
 
 from . import tokens
 from .intercept import Context, process
-from .policy import PolicyError
+from .policy import ALLOW, DENY, ESCALATE, PolicyError
 from .store import AlreadyResolved, Unauthorized
 
+VERDICTS = (ALLOW, ESCALATE, DENY)
+
 DASHBOARD = Path(__file__).with_name("dashboard.html")
+
+
+class QuietHTTPServer(ThreadingHTTPServer):
+    """Demo server that does not dump tracebacks when a browser tab disconnects."""
+
+    daemon_threads = True
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        return
 
 
 def _json_bytes(payload: Any) -> bytes:
@@ -48,6 +59,7 @@ def build_handler(
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(body)
 
@@ -62,7 +74,25 @@ def build_handler(
             raw = self._read_body()
             if not raw:
                 return {}
-            return json.loads(raw.decode("utf-8"))
+            payload = json.loads(raw.decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("request body must be a JSON object")
+            return payload
+
+        def _query(self) -> dict[str, list[str]]:
+            return parse_qs(urlparse(self.path).query)
+
+        def _int_param(self, query: dict[str, list[str]], name: str) -> int | None:
+            raw = query.get(name, [None])[0]
+            if raw is None or raw == "":
+                return None
+            try:
+                value = int(raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{name} must be an integer") from exc
+            if value < 0:
+                raise ValueError(f"{name} must be non-negative")
+            return value
 
         def _error(self, code: int, message: str) -> None:
             self._json(code, {"error": message})
@@ -77,6 +107,28 @@ def build_handler(
                     self._json(200, {"ok": True, "ts": int(time.time())})
                 elif path == "/api/pending":
                     self._json(200, {"approvals": [a.to_dict() for a in ctx.store.list_pending()]})
+                elif path == "/api/decisions":
+                    query = self._query()
+                    decision = (query.get("decision", [""])[0] or "").upper() or None
+                    if decision is not None and decision not in VERDICTS:
+                        self._error(400, f"decision must be one of {', '.join(VERDICTS)}")
+                        return
+                    limit = self._int_param(query, "limit")
+                    if limit is None:
+                        limit = 50
+                    elif limit < 1:
+                        raise ValueError("limit must be at least 1")
+                    limit = min(limit, 200)
+                    records, total, next_before = ctx.store.list_decisions(
+                        decision=decision,
+                        limit=limit,
+                        before=self._int_param(query, "before"),
+                        after=self._int_param(query, "after"),
+                    )
+                    self._json(
+                        200,
+                        {"decisions": records, "total": total, "next_before": next_before},
+                    )
                 elif path == "/api/policy":
                     self._json(200, ctx.policy)
                 elif path == "/api/metrics":
@@ -102,10 +154,14 @@ def build_handler(
             try:
                 if path == "/api/simulate":
                     payload = self._read_json()
+                    customer = payload.get("customer") or {}
+                    refund = payload.get("refund") or {}
+                    if not isinstance(customer, dict) or not isinstance(refund, dict):
+                        raise ValueError("customer and refund must be objects")
                     event = {
                         "contact_id": payload.get("contact_id") or f"web-{uuid.uuid4().hex[:8]}",
-                        "customer": payload.get("customer", {}),
-                        "refund": dict(payload.get("refund", {})),
+                        "customer": customer,
+                        "refund": dict(refund),
                     }
                     if payload.get("fresh") or "request_id" not in event["refund"]:
                         event["refund"]["request_id"] = f"req-{uuid.uuid4().hex[:10]}"
@@ -156,9 +212,14 @@ def build_handler(
                     return
 
             if "application/x-www-form-urlencoded" in content_type:
-                payload = json.loads(parse_qs(raw)["payload"][0])
+                form = parse_qs(raw)
+                if "payload" not in form:
+                    raise ValueError("slack payload missing")
+                payload = json.loads(form["payload"][0])
             else:
                 payload = json.loads(raw or "{}")
+            if not isinstance(payload, dict):
+                raise ValueError("slack payload must be an object")
 
             from .slack import parse_action
 
@@ -172,7 +233,7 @@ def build_handler(
 
 def serve(ctx: Context, port: int = 8765, scenarios=None, slack_signing_secret=None) -> None:
     handler = build_handler(ctx, scenarios=scenarios, slack_signing_secret=slack_signing_secret)
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), handler)
+    httpd = QuietHTTPServer(("127.0.0.1", port), handler)
     print(f"RefundGuard demo running at http://127.0.0.1:{port}")
     print("  POST /api/simulate   GET /api/pending   GET /audit/export")
     try:

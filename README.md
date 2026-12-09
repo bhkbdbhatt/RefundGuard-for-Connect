@@ -18,7 +18,8 @@ four-service pitch. It is a validation instrument, not a company yet.
 - **Three verdicts** — `EXECUTE` (allow), `PAUSE` (human approval), `BLOCK` (hard limit).
 - **Hash-chained audit log** — append-only; editing any past record breaks verification.
 - **Signed, expiring, single-use approvals** — HMAC tokens; Slack-compatible Block Kit card.
-- **Local demo server + dashboard** — run it on a laptop, no AWS account.
+- **Local demo server + dashboard** — approval queue, seq-ordered decision ledger with
+  record hashes, and a read-only policy inspector. Run it on a laptop, no AWS account.
 - **A seed policy pack** for e-commerce (`policies/ecommerce-refund.v1.json`).
 - **The 10-call validation kit** (`docs/VALIDATION.md`) — the thing to do before writing more code.
 
@@ -54,8 +55,9 @@ python -m refundguard verify --audit var/audit.jsonl
 python -m unittest discover -s tests -t . -v
 ```
 
-The demo appends to `var/audit.jsonl` (append-only is the point). Delete that file to
-start a fresh run.
+The demo appends to `var/audit.jsonl` (append-only is the point). On start the store
+rebuilds the decision ledger and approval queue from that log, so a restart keeps its
+state. Each `demo` run uses fresh request ids; delete the audit file to start over.
 
 ## How a decision is made
 
@@ -99,10 +101,10 @@ refundguard/           package
   slack.py             Block Kit card + action parsing
   intercept.py         the Connect-flow entry point
   server.py            local demo HTTP server
-  dashboard.html       approve/reject UI
+  dashboard.html       approval queue + decision ledger
 policies/              policy packs (the content moat seed)
 demo/                  canned scenarios
-tests/                 46 tests, stdlib unittest
+tests/                 55 tests, stdlib unittest
 docs/                  policy spec, validation kit, deployment port
 ```
 

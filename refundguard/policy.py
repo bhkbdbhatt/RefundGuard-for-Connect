@@ -65,6 +65,11 @@ class Decision:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+    @staticmethod
+    def from_dict(data: dict[str, Any]) -> "Decision":
+        fields = set(Decision.__dataclass_fields__)
+        return Decision(**{k: v for k, v in data.items() if k in fields})
+
 
 def load_policy(source: str | dict[str, Any]) -> dict[str, Any]:
     """Load a policy pack from a path or a dict and validate its shape."""

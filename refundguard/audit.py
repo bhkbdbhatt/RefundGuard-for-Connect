@@ -122,6 +122,8 @@ class AuditLog:
     def records(self) -> list[dict[str, Any]]:
         if not self.path:
             return list(self._records)
+        if not os.path.exists(self.path):
+            return []
         out: list[dict[str, Any]] = []
         with open(self.path, "r", encoding="utf-8") as fh:
             for line in fh:

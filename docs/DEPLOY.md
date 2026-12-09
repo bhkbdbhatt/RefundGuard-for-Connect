@@ -24,8 +24,9 @@ piece to AWS and names the one interface you must implement before a real deploy
 
 | Item | pk | sk | Notes |
 |---|---|---|---|
-| Decision | `DEC#<decision_id>` | `META` | Full decision payload |
-| Idempotency | `IDEM#<contact_id>:<request_id>` | `META` | `attribute_not_exists(pk)` put → exactly-once |
+| Decision | `DEC#<decision_id>` | `META` | Full decision payload (replay source) |
+| Decision ledger | `DECISION` | `%012d` seq | Denormalised copy for ordered, paginated reads |
+| Idempotency | `IDEM#<contact_id>:<request_id>` | `META` | `attribute_not_exists(pk)` put → exactly-once; stores `decision_id` + `seq` |
 | Approval | `APR#<approval_id>` | `META` | Status, token expiry, resolver |
 | Audit record | `AUDIT` | `%012d` seq | Hash-chained payload |
 | Audit head | `AUDIT` | `HEAD` | `seq` + `prev_hash` |
@@ -36,13 +37,30 @@ piece to AWS and names the one interface you must implement before a real deploy
 
 ```python
 record_decision(decision) -> audit_record
-find_decision(idempotency_key) -> Decision | None
+find_decision(idempotency_key) -> Decision | None   # every verdict, not just ESCALATE
+list_decisions(decision=None, limit=50, before=None, after=None)
+    -> (page, total, next_before)                    # newest first, seq-ordered
 create_approval(approval) -> Approval     # idempotent on idempotency_key
 get_approval(approval_id) -> Approval | None
 find_approval_by_key(idempotency_key) -> Approval | None
 list_pending(now=None) -> list[Approval]
 resolve(approval_id, decision, actor, token, now=None) -> Approval
+counts(now=None) -> dict                  # dashboard metrics
 ```
+
+Three details that are easy to get wrong:
+
+- **Idempotency covers `ALLOW` and `DENY`, not only `ESCALATE`.** A retried
+  `EXECUTE` must not refund twice; a retried `BLOCK` must not write a second audit
+  record for the same request. The local reference store had this bug and the
+  regression test is `test_idempotent_allow_replays_without_duplicate_decision`.
+- **The ledger read is seq-ordered.** `DECISION/%012d` exists because `DEC#<id>` is
+  hash-keyed and cannot answer "newest 50, before seq X" without a GSI. Either write
+  the ledger item in the same write path, or add a GSI partitioned on
+  `kind = DECISION` and sorted on `seq`. Do not scan `AUDIT` and filter on `type`
+  at request time.
+- `counts()` must compute `pending` from **unexpired** approvals so the queue and
+  the metric agree, and report expired ones separately (`expired`).
 
 ### Hash-chain concurrency
 

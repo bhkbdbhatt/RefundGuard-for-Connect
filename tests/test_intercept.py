@@ -1,3 +1,5 @@
+import os
+import tempfile
 import unittest
 
 from refundguard.audit import AuditLog
@@ -66,6 +68,17 @@ class InterceptTests(unittest.TestCase):
         self.assertEqual(len(ctx.store.list_pending()), 1)
         self.assertEqual(len(ctx.notifier.sent), 1)
 
+    def test_replay_is_idempotent_for_deny(self):
+        ctx = build_ctx()
+        denied = {"contact_id": "cus-1", "customer": customer(), "refund": refund(reason="buyer_remorse")}
+        first = process(denied, ctx)
+        second = process(denied, ctx)
+        self.assertEqual(first["decision"], "DENY")
+        self.assertTrue(second["replay"])
+        self.assertEqual(first["decision_id"], second["decision_id"])
+        decisions = [r for r in ctx.audit.records() if r["type"] == "decision"]
+        self.assertEqual(len(decisions), 1)
+
     def test_audit_has_decision_and_approval_records(self):
         ctx = build_ctx()
         result = process(event(tenure_days=5), ctx)
@@ -81,6 +94,43 @@ class InterceptTests(unittest.TestCase):
             process({"customer": {}, "refund": refund()}, ctx)
         with self.assertRaises(ValueError):
             process({"contact_id": "c", "customer": {}, "refund": {}}, ctx)
+
+    def test_state_rehydrates_from_audit_after_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "audit.jsonl")
+            audit = AuditLog(path)
+            ctx = Context(
+                policy=POLICY,
+                store=MemoryStore(audit, SECRET),
+                secret=SECRET,
+                notifier=LogNotifier(),
+                audit=audit,
+            )
+            first = process(event(tenure_days=5), ctx)
+            pending = ctx.store.list_pending()[0]
+
+            restarted_audit = AuditLog(path)
+            restarted = MemoryStore(restarted_audit, SECRET)
+            counts = restarted.counts()
+            self.assertEqual(counts["decisions"], 1)
+            self.assertEqual(counts["pending"], 1)
+            self.assertEqual(len(restarted.list_decisions()[0]), 1)
+
+            prior = restarted.find_decision("cus-1:r1")
+            self.assertIsNotNone(prior)
+            self.assertEqual(prior.decision_id, first["decision_id"])
+
+            # Signed approvals survive the restart and stay single-use.
+            restored = restarted.list_pending()[0]
+            self.assertEqual(restored.approval_id, pending.approval_id)
+            resolved = restarted.resolve(
+                restored.approval_id, "APPROVED", "sup-1", restored.token
+            )
+            self.assertEqual(resolved.status, "APPROVED")
+
+            third = MemoryStore(AuditLog(path), SECRET)
+            self.assertEqual(third.counts()["pending"], 0)
+            self.assertEqual(third.get_approval(restored.approval_id).resolved_by, "sup-1")
 
 
 if __name__ == "__main__":

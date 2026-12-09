@@ -1,23 +1,25 @@
 """Approval storage.
 
-`MemoryStore` is the reference implementation and what the local demo uses. The
-deployed adapter (`refundguard/dynamo.py`) implements the same surface against
+`MemoryStore` is the reference implementation and what the local demo uses. It rebuilds
+its view from the audit log on start, so a restart keeps the ledger and queue. The
+deployed adapter (documented in `docs/DEPLOY.md`) implements the same surface against
 DynamoDB. Keeping the interface small is deliberate: a policy layer that grows a
 storage abstraction with twenty methods is a policy layer nobody will trust.
 """
 
 from __future__ import annotations
 
+import statistics
 import threading
 import time
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
 from . import tokens
 from .audit import AuditLog
-from .policy import Decision
+from .policy import ALLOW, DENY, ESCALATE, Decision
 
 PENDING = "PENDING"
 APPROVED = "APPROVED"
@@ -54,6 +56,8 @@ class Approval:
     created_at: str
     token: str
     expires_at: int
+    risk_multiplier: float = 1.0
+    risk_factors: list[str] = field(default_factory=list)
     resolved_at: str | None = None
     resolved_by: str | None = None
 
@@ -90,6 +94,8 @@ def new_approval(
         created_at=decision.created_at,
         token=tokens.sign_token(secret, str(decision.request.get("request_id")), expires_at),
         expires_at=expires_at,
+        risk_multiplier=decision.risk_multiplier,
+        risk_factors=list(decision.risk_factors),
     )
 
 
@@ -102,23 +108,100 @@ class MemoryStore:
         self._approvals: dict[str, Approval] = {}
         self._by_key: dict[str, str] = {}
         self._decisions: dict[str, Decision] = {}
+        self._decisions_by_key: dict[str, str] = {}
+        self._ledger: list[dict[str, Any]] = []
         self._lock = threading.RLock()
+        self._replay_audit()
+
+    def _replay_audit(self) -> None:
+        """Rebuild state from the audit log.
+
+        The log is the source of truth. Without this, a restart shows an intact
+        audit chain next to an empty ledger — which is exactly the kind of
+        inconsistency the product exists to prevent.
+        """
+        for record in self.audit.records():
+            type_ = record.get("type")
+            payload = record.get("payload") or {}
+            if type_ == "decision":
+                try:
+                    decision = Decision.from_dict(payload)
+                except TypeError:
+                    continue
+                self._decisions[decision.decision_id] = decision
+                self._decisions_by_key[self._decision_key(decision)] = decision.decision_id
+                self._ledger.append(
+                    {
+                        **payload,
+                        "seq": record.get("seq"),
+                        "hash": record.get("hash"),
+                        "ts": record.get("ts"),
+                    }
+                )
+            elif type_ == "approval_requested":
+                try:
+                    approval = Approval.from_dict(payload)
+                except TypeError:
+                    continue
+                self._approvals[approval.approval_id] = approval
+                self._by_key[approval.idempotency_key] = approval.approval_id
+            elif type_ == "approval_resolved":
+                approval = self._approvals.get(str(payload.get("approval_id")))
+                if approval is not None:
+                    approval.status = str(payload.get("status", approval.status))
+                    approval.resolved_by = payload.get("actor")
+                    approval.resolved_at = record.get("ts")
 
     # -- decisions ---------------------------------------------------------
     def record_decision(self, decision: Decision) -> dict[str, Any]:
         with self._lock:
+            audit_record = self.audit.append("decision", decision.to_dict())
             self._decisions[decision.decision_id] = decision
-            return self.audit.append("decision", decision.to_dict())
+            self._decisions_by_key[self._decision_key(decision)] = decision.decision_id
+            self._ledger.append(
+                {
+                    **decision.to_dict(),
+                    "seq": audit_record["seq"],
+                    "hash": audit_record["hash"],
+                    "ts": audit_record["ts"],
+                }
+            )
+            return audit_record
+
+    @staticmethod
+    def _decision_key(decision: Decision) -> str:
+        return f"{decision.request.get('contact_id')}:{decision.request.get('request_id')}"
 
     def find_decision(self, idempotency_key: str) -> Decision | None:
+        """Idempotency applies to every verdict, not just escalations.
+
+        A retried EXECUTE must not refund twice; a retried BLOCK must not create a
+        second audit record for the same request.
+        """
         with self._lock:
-            approval_id = self._by_key.get(idempotency_key)
-            if approval_id is None:
-                return None
-            approval = self._approvals.get(approval_id)
-            if approval is None:
-                return None
-            return self._decisions.get(approval.decision_id)
+            decision_id = self._decisions_by_key.get(idempotency_key)
+            return self._decisions.get(decision_id) if decision_id else None
+
+    def list_decisions(
+        self,
+        decision: str | None = None,
+        limit: int = 50,
+        before: int | None = None,
+        after: int | None = None,
+    ) -> tuple[list[dict[str, Any]], int, int | None]:
+        """Return (page, total matching filter, next_before) newest first."""
+        with self._lock:
+            matching = [
+                r for r in self._ledger if decision is None or r["decision"] == decision
+            ]
+            ordered = sorted(matching, key=lambda r: r["seq"], reverse=True)
+            if before is not None:
+                ordered = [r for r in ordered if r["seq"] < before]
+            if after is not None:
+                ordered = [r for r in ordered if r["seq"] > after]
+            page = ordered[:limit]
+            next_before = page[-1]["seq"] if len(ordered) > limit else None
+            return page, len(matching), next_before
 
     # -- approvals ---------------------------------------------------------
     def create_approval(self, approval: Approval) -> Approval:
@@ -187,11 +270,69 @@ class MemoryStore:
             )
             return approval
 
-    def counts(self) -> dict[str, int]:
+    def counts(self, now: int | None = None) -> dict[str, Any]:
+        """Metrics for the dashboard. `pending` matches `list_pending` (not expired)."""
+        current = int(now if now is not None else time.time())
         with self._lock:
-            pending = len([a for a in self._approvals.values() if a.status == PENDING])
+            decisions = len(self._ledger)
+            by_verdict = {ALLOW: 0, ESCALATE: 0, DENY: 0}
+            blocked_cents = 0
+            for record in self._ledger:
+                verdict = record["decision"]
+                if verdict in by_verdict:
+                    by_verdict[verdict] += 1
+                if verdict == DENY:
+                    blocked_cents += int(record["amount_cents"])
+
+            active_pending = [
+                a
+                for a in self._approvals.values()
+                if a.status == PENDING and a.expires_at >= current
+            ]
+            expired = len(
+                [
+                    a
+                    for a in self._approvals.values()
+                    if a.status == PENDING and a.expires_at < current
+                ]
+            )
+            resolved = [a for a in self._approvals.values() if a.status != PENDING]
+            latencies = [
+                ms
+                for ms in (_latency_seconds(a) for a in resolved)
+                if ms is not None
+            ]
             return {
-                "decisions": len(self._decisions),
-                "pending": pending,
+                "decisions": decisions,
+                "by_verdict": by_verdict,
+                "pending": len(active_pending),
+                "expired": expired,
                 "approvals": len(self._approvals),
+                "approved": len([a for a in resolved if a.status == APPROVED]),
+                "rejected": len([a for a in resolved if a.status == REJECTED]),
+                "amount_pending_cents": sum(a.amount_cents for a in active_pending),
+                "amount_blocked_cents": blocked_cents,
+                "auto_approve_rate": (
+                    round(by_verdict[ALLOW] / decisions, 4) if decisions else 0.0
+                ),
+                "median_approval_seconds": (
+                    round(statistics.median(latencies), 1) if latencies else None
+                ),
             }
+
+
+def _parse_ts(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _latency_seconds(approval: Approval) -> float | None:
+    start = _parse_ts(approval.created_at)
+    end = _parse_ts(approval.resolved_at)
+    if start is None or end is None:
+        return None
+    return max(0.0, end - start)
