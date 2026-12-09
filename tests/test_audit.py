@@ -1,7 +1,9 @@
 import json
 import os
 import tempfile
+import threading
 import unittest
+from unittest import mock
 
 from refundguard.audit import AuditLog, GENESIS
 
@@ -129,6 +131,82 @@ class SignedHeadTests(unittest.TestCase):
             self.assertIn("chain intact", detail)
 
             self.assertTrue(os.path.exists(path + ".head"))
+
+
+class AnchorDurabilityTests(unittest.TestCase):
+    """The signed head must survive readers, and a failed anchor write must not poison the log."""
+
+    def test_failed_anchor_write_rolls_back_the_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "audit.jsonl")
+            log = AuditLog(path, secret="s3cret")
+            log.append("decision", {"n": 1})
+            with open(path, "rb") as fh:
+                before = fh.read()
+
+            with mock.patch.object(log, "_write_anchor", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    log.append("decision", {"n": 2})
+
+            with open(path, "rb") as fh:
+                self.assertEqual(fh.read(), before, "partial record left on disk")
+            self.assertEqual(log.records()[-1]["seq"], 1)
+
+            # The failed append must leave the object usable.
+            record = log.append("decision", {"n": 3})
+            self.assertEqual(record["seq"], 2)
+            ok, detail = log.verify()
+            self.assertTrue(ok, detail)
+
+    def test_transient_replace_error_is_retried(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "audit.jsonl")
+            real_replace = os.replace
+            attempts = {"n": 0}
+
+            def flaky(src, dst):
+                if str(dst).endswith(".head") and attempts["n"] == 0:
+                    attempts["n"] += 1
+                    raise PermissionError("sharing violation")
+                return real_replace(src, dst)
+
+            log = AuditLog(path, secret="s3cret")
+            with mock.patch("refundguard.audit.os.replace", side_effect=flaky):
+                log.append("decision", {"n": 1})
+
+            self.assertEqual(attempts["n"], 1)
+            ok, detail = log.verify()
+            self.assertTrue(ok, detail)
+
+    def test_verify_does_not_race_appends(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "audit.jsonl")
+            log = AuditLog(path, secret="s3cret")
+            log.append("decision", {"n": 0})
+
+            errors = []
+            stop = threading.Event()
+
+            def reader():
+                while not stop.is_set():
+                    try:
+                        log.verify()
+                    except Exception as exc:  # noqa: BLE001 - surfaced as a test failure
+                        errors.append(exc)
+                        return
+
+            thread = threading.Thread(target=reader, daemon=True)
+            thread.start()
+            try:
+                for n in range(40):
+                    log.append("decision", {"n": n})
+            finally:
+                stop.set()
+                thread.join(timeout=5)
+
+            self.assertEqual(errors, [], f"verify raised during append: {errors}")
+            ok, detail = log.verify()
+            self.assertTrue(ok, detail)
 
 
 if __name__ == "__main__":

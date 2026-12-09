@@ -23,6 +23,7 @@ import hmac
 import json
 import os
 import threading
+import time
 from datetime import datetime, timezone
 from typing import Any, Callable
 
@@ -118,6 +119,13 @@ class AuditLog:
             fh.write(canonical(record))
             fh.write("\n")
 
+    def _truncate_to(self, size: int) -> None:
+        """Undo a partially written append. Raises if the file cannot be repaired."""
+        if not self.path:
+            return
+        with open(self.path, "r+b") as fh:
+            fh.truncate(size)
+
     # -- signed head -------------------------------------------------------
     @property
     def _anchor_path(self) -> str | None:
@@ -139,7 +147,18 @@ class AuditLog:
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, sort_keys=True)
-        os.replace(tmp, path)
+        # Windows refuses os.replace while another process holds the target open.
+        # A concurrent `verify` (the dashboard polls /api/audit/verify) can do
+        # exactly that, and the failure is a transient sharing violation, not a
+        # corrupt head. Retry briefly before giving up.
+        for attempt in range(50):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt == 49:
+                    raise
+                time.sleep(0.01)
 
     def _read_anchor(self) -> tuple[int, str]:
         """Return (seq, hash) or raise ValueError if unreadable/forged."""
@@ -192,12 +211,28 @@ class AuditLog:
                 "payload": payload,
                 "hash": digest,
             }
-            self._write_line(record)
+            size_before = (
+                os.path.getsize(self.path)
+                if self.path and os.path.exists(self.path)
+                else 0
+            )
+            try:
+                self._write_line(record)
+                if self._anchor_path:
+                    self._write_anchor(seq, digest)
+            except OSError:
+                # A record without its matching head looks like truncation forever:
+                # every later append would refuse. Undo the line before surfacing.
+                try:
+                    self._truncate_to(size_before)
+                except OSError as rollback_exc:
+                    self._anchor_problem = (
+                        f"failed to roll back a partial append: {rollback_exc}"
+                    )
+                raise
             self._seq = seq
             self._prev = digest
             self._records.append(record)
-            if self._anchor_path:
-                self._write_anchor(seq, digest)
             return record
 
     def records(self) -> list[dict[str, Any]]:
@@ -214,7 +249,16 @@ class AuditLog:
         return out
 
     def verify(self, records: list[dict[str, Any]] | None = None) -> tuple[bool, str]:
-        """Verify the chain. Returns (ok, human-readable detail)."""
+        """Verify the chain. Returns (ok, human-readable detail).
+
+        Serialized against `append`: on Windows a reader holding the head open
+        makes the atomic replace fail, and a reader can also see a half-written
+        log line. The lock removes both races inside one process.
+        """
+        with self._lock:
+            return self._verify(records)
+
+    def _verify(self, records: list[dict[str, Any]] | None = None) -> tuple[bool, str]:
         items = records if records is not None else self.records()
         prev = GENESIS
         expected_seq = 1
