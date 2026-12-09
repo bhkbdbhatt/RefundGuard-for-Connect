@@ -16,7 +16,7 @@ four-service pitch. It is a validation instrument, not a company yet.
 
 - **Expected-loss policy engine** â€” gates on risk-adjusted loss, not a dollar threshold.
 - **Three verdicts** â€” `EXECUTE` (allow), `PAUSE` (human approval), `BLOCK` (hard limit).
-- **Hash-chained audit log** â€” append-only; editing any past record breaks verification.
+- **Hash-chained audit log** ” append-only; editing any past record breaks verification.
 - **Signed, expiring, single-use approvals** â€” HMAC tokens; Slack-compatible Block Kit card.
 - **Local demo server + dashboard** â€” approval queue, seq-ordered decision ledger with
   record hashes, and a read-only policy inspector. Run it on a laptop, no AWS account.
