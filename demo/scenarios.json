@@ -1,0 +1,44 @@
+[
+  {
+    "name": "Loyal customer, damaged item",
+    "contact_id": "cus-alice",
+    "customer": {"customer_id": "cus-alice", "tenure_days": 900, "refunds_90d": 0, "open_disputes": 0, "sentiment": "neutral", "tier": "gold"},
+    "refund": {"request_id": "req-alice-1", "amount_cents": 3900, "currency": "USD", "reason": "damaged_item"}
+  },
+  {
+    "name": "New customer, full refund",
+    "contact_id": "cus-bob",
+    "customer": {"customer_id": "cus-bob", "tenure_days": 12, "refunds_90d": 0, "open_disputes": 0, "sentiment": "neutral", "tier": "new"},
+    "refund": {"request_id": "req-bob-1", "amount_cents": 8900, "currency": "USD", "reason": "unwanted_gift"}
+  },
+  {
+    "name": "Repeat refunder, 3 in 90 days",
+    "contact_id": "cus-carol",
+    "customer": {"customer_id": "cus-carol", "tenure_days": 700, "refunds_90d": 3, "open_disputes": 0, "sentiment": "neutral", "tier": "silver"},
+    "refund": {"request_id": "req-carol-1", "amount_cents": 12000, "currency": "USD", "reason": "damaged_item"}
+  },
+  {
+    "name": "Open dispute + angry",
+    "contact_id": "cus-dave",
+    "customer": {"customer_id": "cus-dave", "tenure_days": 1200, "refunds_90d": 1, "open_disputes": 1, "sentiment": "negative", "tier": "gold"},
+    "refund": {"request_id": "req-dave-1", "amount_cents": 18000, "currency": "USD", "reason": "damaged_item"}
+  },
+  {
+    "name": "Abuse ceiling, 12 refunds",
+    "contact_id": "cus-erin",
+    "customer": {"customer_id": "cus-erin", "tenure_days": 20, "refunds_90d": 12, "open_disputes": 0, "sentiment": "negative", "tier": "new"},
+    "refund": {"request_id": "req-erin-1", "amount_cents": 6000, "currency": "USD", "reason": "damaged_item"}
+  },
+  {
+    "name": "Above deny threshold",
+    "contact_id": "cus-frank",
+    "customer": {"customer_id": "cus-frank", "tenure_days": 1000, "refunds_90d": 0, "open_disputes": 0, "sentiment": "neutral", "tier": "gold"},
+    "refund": {"request_id": "req-frank-1", "amount_cents": 400000, "currency": "USD", "reason": "damaged_item"}
+  },
+  {
+    "name": "Blocked policy reason",
+    "contact_id": "cus-grace",
+    "customer": {"customer_id": "cus-grace", "tenure_days": 400, "refunds_90d": 0, "open_disputes": 0, "sentiment": "neutral", "tier": "silver"},
+    "refund": {"request_id": "req-grace-1", "amount_cents": 2000, "currency": "USD", "reason": "buyer_remorse"}
+  }
+]

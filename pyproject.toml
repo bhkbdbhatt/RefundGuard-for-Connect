@@ -1,0 +1,19 @@
+[project]
+name = "refundguard"
+version = "0.1.0"
+description = "Audit-grade authorization gate for customer-ops refunds"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+refundguard = "refundguard.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["refundguard"]
+
+[tool.setuptools.package-data]
+refundguard = ["dashboard.html"]

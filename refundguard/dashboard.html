@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>RefundGuard — evidence layer</title>
+<style>
+  :root {
+    --bg: #0b1220; --panel: #121b2d; --line: #22304a; --text: #e6edf7;
+    --muted: #8ba0bf; --accent: #4da3ff; --ok: #35d07f; --warn: #ffb020; --bad: #ff5c72;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.5 ui-sans-serif, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: radial-gradient(1200px 600px at 20% -10%, #16233c 0%, var(--bg) 55%); color: var(--text); }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    padding: 18px 28px; border-bottom: 1px solid var(--line); background: rgba(11,18,32,.8); position: sticky; top: 0; backdrop-filter: blur(8px); }
+  h1 { font-size: 16px; margin: 0; letter-spacing: .2px; }
+  h1 span { color: var(--accent); }
+  .sub { color: var(--muted); font-size: 12px; }
+  main { max-width: 1080px; margin: 0 auto; padding: 24px 28px 80px; }
+  .row { display:flex; gap:12px; flex-wrap:wrap; align-items:center; }
+  .pill { border:1px solid var(--line); background:var(--panel); color:var(--muted); padding:6px 10px; border-radius:999px; font-size:12px; }
+  .pill.ok { color: var(--ok); border-color: #1d4a35; }
+  .pill.bad { color: var(--bad); border-color: #4a1d25; }
+  .metrics { display:grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 20px 0; }
+  .metric { background: var(--panel); border:1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+  .metric b { display:block; font-size: 26px; font-weight: 650; }
+  .metric span { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing:.08em; }
+  section { margin-top: 26px; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing:.1em; color: var(--muted); margin: 0 0 12px; }
+  button { font: inherit; cursor: pointer; border-radius: 8px; border:1px solid var(--line);
+    background:#18233a; color: var(--text); padding: 8px 12px; }
+  button:hover { border-color: var(--accent); }
+  button.sim { background: #16233c; }
+  button.approve { background:#123b2a; border-color:#1d4a35; color:#bff3d6; }
+  button.reject { background:#3b1420; border-color:#4a1d25; color:#ffc9d1; }
+  .card { background: var(--panel); border:1px solid var(--line); border-left:3px solid var(--warn);
+    border-radius: 12px; padding: 16px; margin-bottom: 12px; }
+  .card .amt { font-size: 22px; font-weight: 650; }
+  .card .meta { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .card .why { margin: 10px 0 12px; padding: 8px 10px; background:#0e1728; border-radius:8px;
+    color:#c9d6ea; font-size: 12px; border:1px solid #1b2740; }
+  .empty { color: var(--muted); border:1px dashed var(--line); border-radius: 12px; padding: 22px; text-align:center; }
+  .feed { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; color:#b9c8de;
+    background:#0a1120; border:1px solid var(--line); border-radius: 12px; padding: 12px; max-height: 220px; overflow:auto; }
+  .feed div { padding: 2px 0; border-bottom: 1px solid rgba(34,48,74,.4); }
+  .ALLOW { color: var(--ok); } .ESCALATE { color: var(--warn); } .DENY { color: var(--bad); }
+  .hint { color: var(--muted); font-size: 12px; margin-top: 8px; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Refund<span>Guard</span></h1>
+    <div class="sub">The audit trail finance signs off on. The gate is a feature.</div>
+  </div>
+  <div class="row">
+    <span id="audit-pill" class="pill">audit: checking…</span>
+  </div>
+</header>
+
+<main>
+  <div class="metrics">
+    <div class="metric"><span>Decisions</span><b id="m-decisions">0</b></div>
+    <div class="metric"><span>Pending approvals</span><b id="m-pending">0</b></div>
+    <div class="metric"><span>Total approvals</span><b id="m-approvals">0</b></div>
+  </div>
+
+  <section>
+    <h2>Run a scenario</h2>
+    <div id="scenarios" class="row"></div>
+    <div class="hint">Each click posts one refund request through the policy engine. Watch EXECUTE / PAUSE / BLOCK and the approval queue.</div>
+  </section>
+
+  <section>
+    <h2>Approval queue</h2>
+    <div id="pending"><div class="empty">No pending approvals.</div></div>
+  </section>
+
+  <section>
+    <h2>Decision feed</h2>
+    <div id="feed" class="feed"><div>waiting…</div></div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const money = (c) => "$" + (c/100).toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2});
+
+let scenarios = [];
+
+async function loadScenarios() {
+  const r = await fetch("/api/scenarios"); const data = await r.json();
+  scenarios = data.scenarios || [];
+  const wrap = $("scenarios"); wrap.innerHTML = "";
+  scenarios.forEach((s) => {
+    const b = document.createElement("button");
+    b.className = "sim"; b.textContent = s.name;
+    b.onclick = () => simulate(s);
+    wrap.appendChild(b);
+  });
+}
+
+async function simulate(s) {
+  const body = { contact_id: s.contact_id, customer: s.customer, refund: s.refund, fresh: true };
+  const r = await fetch("/api/simulate", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body) });
+  const d = await r.json();
+  logDecision(d);
+  refresh();
+}
+
+function logDecision(d) {
+  const feed = $("feed");
+  if (feed.firstChild && feed.firstChild.textContent === "waiting…") feed.innerHTML = "";
+  const line = document.createElement("div");
+  line.innerHTML = `<span class="${esc(d.decision)}">${esc(d.decision)}</span> ` +
+    `${esc(d.action)} · ${esc(money(d.amount_cents))} → exp ${esc(money(d.expected_loss_cents))} · ` +
+    `${esc((d.reasons||[]).join(", "))}`;
+  feed.prepend(line);
+}
+
+async function refresh() {
+  const [p, m] = await Promise.all([
+    fetch("/api/pending").then(r => r.json()),
+    fetch("/api/metrics").then(r => r.json()),
+  ]);
+  $("m-decisions").textContent = m.decisions ?? 0;
+  $("m-pending").textContent = m.pending ?? 0;
+  $("m-approvals").textContent = m.approvals ?? 0;
+
+  const list = p.approvals || [];
+  const wrap = $("pending");
+  if (!list.length) { wrap.innerHTML = '<div class="empty">No pending approvals.</div>'; return; }
+  wrap.innerHTML = "";
+  list.forEach(a => {
+    const c = a.customer || {};
+    const el = document.createElement("div");
+    el.className = "card";
+    el.innerHTML = `
+      <div class="amt">${esc(money(a.amount_cents))} ${esc(a.currency)}</div>
+      <div class="meta">expected loss ${esc(money(a.expected_loss_cents))} · ${esc(a.contact_id)} · tenure ${esc(c.tenure_days)}d · ${esc(c.refunds_90d)} refunds/90d · ${esc(c.open_disputes)} disputes</div>
+      <div class="why">${esc((a.reasons||[]).join(" · "))}</div>
+      <div class="row">
+        <button class="approve">Approve</button>
+        <button class="reject">Reject</button>
+      </div>`;
+    el.querySelector(".approve").onclick = () => resolve(a, "APPROVED");
+    el.querySelector(".reject").onclick = () => resolve(a, "REJECTED");
+    wrap.appendChild(el);
+  });
+}
+
+async function resolve(a, decision) {
+  const r = await fetch(`/api/approvals/${a.approval_id}/resolve`, {
+    method:"POST", headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({ decision, token: a.token, actor: "demo-supervisor" })
+  });
+  const d = await r.json();
+  const feed = $("feed");
+  const line = document.createElement("div");
+  line.innerHTML = `<span class="${decision==="APPROVED"?"ALLOW":"DENY"}">${esc(decision)}</span> approval ${esc(a.approval_id.slice(0,8))} by demo-supervisor`;
+  feed.prepend(line);
+  refresh();
+}
+
+async function verifyAudit() {
+  const r = await fetch("/api/audit/verify"); const d = await r.json();
+  const pill = $("audit-pill");
+  pill.className = "pill " + (d.ok ? "ok" : "bad");
+  pill.textContent = (d.ok ? "audit: chain intact · " : "audit: BROKEN · ") + d.records + " records";
+}
+
+loadScenarios();
+refresh();
+verifyAudit();
+setInterval(() => { refresh(); verifyAudit(); }, 2500);
+</script>
+</body>
+</html>

@@ -1,0 +1,32 @@
+{
+  "id": "ecommerce-refund",
+  "version": "1.0.0",
+  "vertical": "ecommerce",
+  "currency": "USD",
+  "hard_limits": {
+    "currency": "USD",
+    "max_single_amount_cents": 500000,
+    "max_auto_amount_cents": 25000,
+    "min_tenure_days_auto": 30,
+    "max_refunds_per_90d_auto": 2,
+    "max_refunds_per_90d_hard": 10,
+    "blocked_reasons": ["buyer_remorse", "price_matching"]
+  },
+  "risk_weights": {
+    "repeat_refund_penalty_per": 0.6,
+    "open_dispute_multiplier": 2.5,
+    "new_customer_days": 90,
+    "new_customer_multiplier": 1.5,
+    "negative_sentiment_multiplier": 1.25,
+    "max_multiplier": 25.0
+  },
+  "expected_loss": {
+    "auto_approve_below_cents": 12000,
+    "deny_above_cents": 300000
+  },
+  "escalation": {
+    "channel": "slack",
+    "approver_role": "supervisor",
+    "sla_minutes": 15
+  }
+}
