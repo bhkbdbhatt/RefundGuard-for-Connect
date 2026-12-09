@@ -250,9 +250,9 @@
   <code>POST /api/simulate</code>, <code>GET /api/decisions</code>, <code>GET /api/pending</code>.</p>
 </noscript>
 
-<script>
+<script nonce="__CSP_NONCE__">
 const $ = (id) => document.getElementById(id);
-const esc = (s) => String(s ?? "").replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const esc = (s) => String(s ?? "").replace(/[&<>"'`]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;','`':'&#96;'}[c]));
 const money = (c) => "$" + (Number(c || 0) / 100).toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2});
 const VERDICT_LABEL = { ALLOW: "EXECUTE", ESCALATE: "PAUSE", DENY: "BLOCK" };
 const VERDICT_OF = { EXECUTE: "ALLOW", PAUSE: "ESCALATE", BLOCK: "DENY" };
@@ -507,12 +507,12 @@ async function resolve(a, decision, card, buttons, note) {
     const r = await fetch(`/api/approvals/${encodeURIComponent(a.approval_id)}/resolve`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ decision, token: a.token, actor: "demo-supervisor" }),
+      body: JSON.stringify({ decision, token: a.token }),
     });
     const d = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
     note.innerHTML = '<span class="' + (decision === "APPROVED" ? "ALLOW" : "DENY") + '">' +
-      esc(decision) + "</span> by demo-supervisor";
+      esc(decision) + "</span> by local operator";
     await Promise.all([refreshQueueAndMetrics(), refreshLedger(true), verifyAudit()]);
   } catch (err) {
     note.innerHTML = '<span class="DENY">' + esc(err.message) + "</span>";

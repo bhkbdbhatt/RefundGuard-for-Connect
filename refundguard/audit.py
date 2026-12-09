@@ -19,6 +19,7 @@ Record shape::
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import threading
@@ -26,6 +27,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 GENESIS = "0" * 64
+ANCHOR_SUFFIX = ".head"
 
 
 def _utcnow() -> str:
@@ -62,17 +64,35 @@ def record_hash(seq: int, ts: str, prev_hash: str, type_: str, payload: Any) -> 
 
 
 class AuditLog:
-    """Hash-chained append-only log, optionally persisted as JSON Lines."""
+    """Hash-chained append-only log, optionally persisted as JSON Lines.
 
-    def __init__(self, path: str | None = None, clock: Callable[[], str] = _utcnow):
+    A hash chain proves that *if* you hold a head hash, no earlier record changed.
+    It does not, by itself, notice that the last N records were deleted. When a
+    `secret` is supplied, a signed head (`<path>.head`) is maintained alongside
+    the log so truncation and wholesale rewrites are detected too. The anchor
+    lives on the same disk, so it is tamper-*evident*, not tamper-*proof*: ship
+    the head somewhere the writer cannot rewrite it (S3 Object Lock, a second
+    account) for a real evidence trail.
+    """
+
+    def __init__(
+        self,
+        path: str | None = None,
+        clock: Callable[[], str] = _utcnow,
+        secret: str | None = None,
+    ):
         self.path = path
         self._clock = clock
+        self.secret = secret
         self._lock = threading.RLock()
         self._seq = 0
         self._prev = GENESIS
         self._records: list[dict[str, Any]] = []
+        self._anchor_problem: str | None = None
         if path and os.path.exists(path) and os.path.getsize(path) > 0:
             self._load()
+        if self._anchor_path:
+            self._check_anchor()
 
     # -- internals ---------------------------------------------------------
     def _load(self) -> None:
@@ -98,9 +118,68 @@ class AuditLog:
             fh.write(canonical(record))
             fh.write("\n")
 
+    # -- signed head -------------------------------------------------------
+    @property
+    def _anchor_path(self) -> str | None:
+        if self.path and self.secret:
+            return self.path + ANCHOR_SUFFIX
+        return None
+
+    def _head_mac(self, seq: int, digest: str) -> str:
+        message = f"{seq}:{digest}".encode("utf-8")
+        return hmac.new(
+            str(self.secret).encode("utf-8"), message, hashlib.sha256
+        ).hexdigest()
+
+    def _write_anchor(self, seq: int, digest: str) -> None:
+        path = self._anchor_path
+        if not path:
+            return
+        payload = {"seq": seq, "hash": digest, "mac": self._head_mac(seq, digest)}
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, sort_keys=True)
+        os.replace(tmp, path)
+
+    def _read_anchor(self) -> tuple[int, str]:
+        """Return (seq, hash) or raise ValueError if unreadable/forged."""
+        path = self._anchor_path
+        if not path or not os.path.exists(path):
+            raise ValueError("signed head is missing")
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                anchor = json.load(fh)
+            seq = int(anchor["seq"])
+            digest = str(anchor["hash"])
+            mac = str(anchor["mac"])
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ValueError("signed head is unreadable") from exc
+        if not hmac.compare_digest(mac, self._head_mac(seq, digest)):
+            raise ValueError("signed head MAC does not match")
+        return seq, digest
+
+    def _check_anchor(self) -> None:
+        if not self._anchor_path or not os.path.exists(self._anchor_path):
+            return  # nothing to compare against; verify() will say so
+        try:
+            seq, digest = self._read_anchor()
+        except ValueError as exc:
+            self._anchor_problem = str(exc)
+            return
+        if seq != self._seq or digest != self._prev:
+            self._anchor_problem = (
+                "audit log does not match its signed head "
+                f"(file seq {self._seq}, signed head seq {seq})"
+            )
+
     # -- public API --------------------------------------------------------
     def append(self, type_: str, payload: Any) -> dict[str, Any]:
         with self._lock:
+            if self._anchor_problem:
+                raise RuntimeError(
+                    "refusing to append to a log that does not match its signed head: "
+                    + self._anchor_problem
+                )
             seq = self._seq + 1
             ts = self._clock()
             prev = self._prev
@@ -117,6 +196,8 @@ class AuditLog:
             self._seq = seq
             self._prev = digest
             self._records.append(record)
+            if self._anchor_path:
+                self._write_anchor(seq, digest)
             return record
 
     def records(self) -> list[dict[str, Any]]:
@@ -161,6 +242,29 @@ class AuditLog:
                 )
             prev = str(record["hash"])
             expected_seq += 1
+
+        if self._anchor_problem:
+            return False, f"chain intact but {self._anchor_problem}"
+
+        if self._anchor_path:
+            if not os.path.exists(self._anchor_path):
+                return True, (
+                    f"ok: {len(items)} records, chain intact "
+                    "(no signed head yet; unanchored history)"
+                )
+            try:
+                anchor_seq, anchor_hash = self._read_anchor()
+            except ValueError as exc:
+                return False, str(exc)
+            head_hash = str(items[-1]["hash"]) if items else GENESIS
+            if anchor_seq != len(items) or anchor_hash != head_hash:
+                return False, (
+                    "signed head mismatch: file has "
+                    f"{len(items)} records ending {head_hash[:12]}…, "
+                    f"head says {anchor_seq} ending {anchor_hash[:12]}… "
+                    "(tail truncated or replaced)"
+                )
+
         return True, f"ok: {len(items)} records, chain intact"
 
     def export_jsonl(self) -> str:

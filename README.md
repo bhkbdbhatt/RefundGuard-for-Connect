@@ -7,21 +7,21 @@ feature the evidence trail requires. Finance does not buy "AI may issue refunds"
 buys *"here is why every dollar left the building, and here is proof nobody edited
 the record."*
 
-This repository is the **minimal build the roast allowed** — not the original
+This repository is the **minimal build the roast allowed** â€” not the original
 four-service pitch. It is a validation instrument, not a company yet.
 
 ---
 
 ## What is here
 
-- **Expected-loss policy engine** — gates on risk-adjusted loss, not a dollar threshold.
-- **Three verdicts** — `EXECUTE` (allow), `PAUSE` (human approval), `BLOCK` (hard limit).
-- **Hash-chained audit log** — append-only; editing any past record breaks verification.
-- **Signed, expiring, single-use approvals** — HMAC tokens; Slack-compatible Block Kit card.
-- **Local demo server + dashboard** — approval queue, seq-ordered decision ledger with
+- **Expected-loss policy engine** â€” gates on risk-adjusted loss, not a dollar threshold.
+- **Three verdicts** â€” `EXECUTE` (allow), `PAUSE` (human approval), `BLOCK` (hard limit).
+- **Hash-chained audit log** â€” append-only; editing any past record breaks verification.
+- **Signed, expiring, single-use approvals** â€” HMAC tokens; Slack-compatible Block Kit card.
+- **Local demo server + dashboard** â€” approval queue, seq-ordered decision ledger with
   record hashes, and a read-only policy inspector. Run it on a laptop, no AWS account.
 - **A seed policy pack** for e-commerce (`policies/ecommerce-refund.v1.json`).
-- **The 10-call validation kit** (`docs/VALIDATION.md`) — the thing to do before writing more code.
+- **The 10-call validation kit** (`docs/VALIDATION.md`) â€” the thing to do before writing more code.
 
 ## What this is deliberately *not*
 
@@ -62,10 +62,10 @@ state. Each `demo` run uses fresh request ids; delete the audit file to start ov
 ## How a decision is made
 
 ```
-refund request ──► risk multiplier ──► expected loss ──► rule order ──► verdict
+refund request â”€â”€â–º risk multiplier â”€â”€â–º expected loss â”€â”€â–º rule order â”€â”€â–º verdict
 ```
 
-1. `expected_loss = amount × risk_multiplier`
+1. `expected_loss = amount Ã— risk_multiplier`
 2. Rules are evaluated in a fixed order; the first decisive rule wins.
 3. Only `ALLOW` returns `EXECUTE`. `ESCALATE` returns `PAUSE` and creates a signed
    approval. `DENY` returns `BLOCK`.
@@ -87,15 +87,18 @@ record[n].prev_hash == record[n-1].hash
 ```
 
 Remove a record, reorder two, or edit a past payload and `verify()` fails at that
-point. That is what turns a logfile into something an auditor can accept, and it is
-the reason this should not be open-sourced until the format is a moat.
+point. Deleting the *last* records leaves a consistent prefix, so when a secret is
+configured the log also keeps an HMAC-signed head (`var/audit.jsonl.head`) and refuses
+to append if the file no longer matches it. That turns "a logfile" into evidence an
+auditor can accept, and it is the reason this should not be open-sourced until the
+format is a moat. See `docs/SECURITY.md` for the limits (same-disk anchor).
 
 ## Layout
 
 ```
 refundguard/           package
   policy.py            expected-loss engine
-  audit.py             hash-chained log
+  audit.py             hash-chained log + signed head
   store.py             approval lifecycle (reference store)
   tokens.py            HMAC approval tokens + Slack signature verify
   slack.py             Block Kit card + action parsing
@@ -104,22 +107,33 @@ refundguard/           package
   dashboard.html       approval queue + decision ledger
 policies/              policy packs (the content moat seed)
 demo/                  canned scenarios
-tests/                 55 tests, stdlib unittest
-docs/                  policy spec, validation kit, deployment port
+tests/                 68 tests, stdlib unittest
+docs/                  policy spec, validation kit, deployment port, security, launch
 ```
 
 ## Security notes (read before showing a customer)
 
-- Approval tokens are HMAC-signed, expiring, and single-use. The secret comes from
+- Approval tokens are HMAC-signed, bound to a single approval, expiring at the policy
+  SLA, and single-use. They are never written to the audit log; exporting the audit
+  does not grant the ability to approve a refund. The secret comes from
   `REFUNDGUARD_SECRET`; the default is demo-only.
-- Slack actions verify `X-Slack-Signature` when `--slack-signing-secret` is set.
+- `/slack/actions` verifies `X-Slack-Signature` and is **disabled (`503`)** unless
+  `REFUNDGUARD_SLACK_SIGNING_SECRET` or `--slack-signing-secret` is set.
+- The demo resolve endpoint records the approver as `local-demo`, not a name supplied
+  by the caller. Production identity comes from the verified Slack interaction.
+- Security headers (CSP with a per-response nonce, frame denial, nosniff,
+  no-referrer) and a 1 MiB request-body cap are on by default. Internal errors are
+  logged, not returned.
 - **The demo dashboard returns the approval token to the browser.** That is a demo
   affordance. In production the only path to a token is the signed Slack interaction.
 - The reference store is in-process. Multi-worker deployment requires the DynamoDB
   adapter described in `docs/DEPLOY.md`.
+- Full threat model and accepted risks: `docs/SECURITY.md`.
 
 ## Status
 
 Parked as a venture until validated. The next 90 days are **10 conversations, not 10
-commits** — see `docs/VALIDATION.md`. If two of ten can name a dated, funded,
+commits** â€” see `docs/VALIDATION.md`. If two of ten can name a dated, funded,
 blocked autonomy project, unpark. If not, keep it parked and keep the receipt.
+Launch stages (shadow mode first) are in `docs/LAUNCH.md`.
+

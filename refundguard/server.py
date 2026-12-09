@@ -8,6 +8,8 @@ audit export), so a demo that lands here is a demo that ports.
 from __future__ import annotations
 
 import json
+import logging
+import secrets
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,6 +25,38 @@ from .store import AlreadyResolved, Unauthorized
 VERDICTS = (ALLOW, ESCALATE, DENY)
 
 DASHBOARD = Path(__file__).with_name("dashboard.html")
+
+#: Anything larger than this is not a refund event; refuse before allocating it.
+MAX_BODY_BYTES = 1 << 20  # 1 MiB
+
+log = logging.getLogger(__name__)
+
+#: Sent on every response. The demo has no auth boundary of its own, so these
+#: headers are the control that keeps a browser tab from being the attack surface.
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Cross-Origin-Opener-Policy": "same-origin",
+    "Cross-Origin-Resource-Policy": "same-origin",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+}
+
+CSP_NONCE_TEMPLATE = (
+    "default-src 'none'; "
+    "script-src 'nonce-{nonce}'; "
+    "style-src 'unsafe-inline'; "
+    "connect-src 'self'; "
+    "img-src 'self' data:; "
+    "base-uri 'none'; "
+    "form-action 'none'; "
+    "frame-ancestors 'none'"
+)
+CSP_DEFAULT = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+
+
+class PayloadTooLarge(ValueError):
+    """Request body exceeded MAX_BODY_BYTES."""
 
 
 class QuietHTTPServer(ThreadingHTTPServer):
@@ -42,39 +76,78 @@ def build_handler(
     ctx: Context,
     scenarios: list[dict[str, Any]] | None = None,
     slack_signing_secret: str | None = None,
+    demo_actor: str = "local-demo",
 ):
     dashboard_html = DASHBOARD.read_text(encoding="utf-8")
     scenarios = scenarios or []
 
     class Handler(BaseHTTPRequestHandler):
-        server_version = "RefundGuard/0.1"
+        server_version = "RefundGuard"
+        sys_version = ""
         protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt: str, *args: Any) -> None:  # quiet demo
             return
 
         # -- helpers -------------------------------------------------------
-        def _send(self, code: int, body: bytes, content_type: str) -> None:
+        def _send(
+            self,
+            code: int,
+            body: bytes,
+            content_type: str,
+            extra: dict[str, str] | None = None,
+        ) -> None:
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
+            for name, value in SECURITY_HEADERS.items():
+                self.send_header(name, value)
+            if extra:
+                for name, value in extra.items():
+                    self.send_header(name, value)
+            if code == 413:
+                # We did not drain the body; do not reuse the connection.
+                self.send_header("Connection", "close")
+                self.close_connection = True
             self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):  # client hung up
+                self.close_connection = True
 
-        def _json(self, code: int, payload: Any) -> None:
-            self._send(code, _json_bytes(payload), "application/json; charset=utf-8")
+        def _json(
+            self, code: int, payload: Any, extra: dict[str, str] | None = None
+        ) -> None:
+            headers = {"Content-Security-Policy": CSP_DEFAULT}
+            if extra:
+                headers.update(extra)
+            self._send(
+                code, _json_bytes(payload), "application/json; charset=utf-8", headers
+            )
 
         def _read_body(self) -> bytes:
-            length = int(self.headers.get("Content-Length") or 0)
+            raw_length = self.headers.get("Content-Length")
+            try:
+                length = int(raw_length or 0)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("invalid Content-Length header") from exc
+            if length < 0:
+                raise ValueError("invalid Content-Length header")
+            if length > MAX_BODY_BYTES:
+                raise PayloadTooLarge(
+                    f"request body exceeds {MAX_BODY_BYTES} bytes"
+                )
             return self.rfile.read(length) if length else b""
 
         def _read_json(self) -> dict[str, Any]:
             raw = self._read_body()
             if not raw:
                 return {}
-            payload = json.loads(raw.decode("utf-8"))
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError("request body must be valid UTF-8 JSON") from exc
             if not isinstance(payload, dict):
                 raise ValueError("request body must be a JSON object")
             return payload
@@ -102,7 +175,14 @@ def build_handler(
             path = urlparse(self.path).path
             try:
                 if path in ("/", "/index.html"):
-                    self._send(200, dashboard_html.encode("utf-8"), "text/html; charset=utf-8")
+                    nonce = secrets.token_urlsafe(16)
+                    body = dashboard_html.replace("__CSP_NONCE__", nonce).encode("utf-8")
+                    self._send(
+                        200,
+                        body,
+                        "text/html; charset=utf-8",
+                        {"Content-Security-Policy": CSP_NONCE_TEMPLATE.format(nonce=nonce)},
+                    )
                 elif path == "/health":
                     self._json(200, {"ok": True, "ts": int(time.time())})
                 elif path == "/api/pending":
@@ -143,11 +223,18 @@ def build_handler(
                         200,
                         ctx.audit.export_jsonl().encode("utf-8"),
                         "application/x-ndjson; charset=utf-8",
+                        {
+                            "Content-Disposition": 'attachment; filename="refundguard-audit.jsonl"',
+                            "Content-Security-Policy": CSP_DEFAULT,
+                        },
                     )
                 else:
-                    self._error(404, f"no route: {path}")
-            except Exception as exc:  # pragma: no cover - defensive
-                self._error(500, f"{type(exc).__name__}: {exc}")
+                    self._error(404, "no such route")
+            except ValueError as exc:
+                self._error(400, f"bad request: {exc}")
+            except Exception:
+                log.exception("unhandled error on GET %s", path)
+                self._error(500, "internal server error")
 
         def do_POST(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
@@ -169,11 +256,16 @@ def build_handler(
 
                 elif path.startswith("/api/approvals/") and path.endswith("/resolve"):
                     approval_id = path[len("/api/approvals/") : -len("/resolve")]
+                    if not approval_id or "/" in approval_id:
+                        raise ValueError("invalid approval id")
                     payload = self._read_json()
+                    # Identity is assigned by the server, not asserted by the caller:
+                    # the demo has no auth, and the audit trail must not record a
+                    # name the client picked for itself.
                     approval = ctx.store.resolve(
                         approval_id,
                         str(payload.get("decision", "")),
-                        str(payload.get("actor") or "dashboard-user"),
+                        demo_actor,
                         str(payload.get("token", "")),
                     )
                     self._json(200, {"approval": approval.to_dict()})
@@ -181,7 +273,9 @@ def build_handler(
                 elif path == "/slack/actions":
                     self._handle_slack()
                 else:
-                    self._error(404, f"no route: {path}")
+                    self._error(404, "no such route")
+            except PayloadTooLarge as exc:
+                self._error(413, str(exc))
             except AlreadyResolved as exc:
                 self._error(409, str(exc))
             except Unauthorized as exc:
@@ -192,24 +286,30 @@ def build_handler(
                 self._error(400, str(exc))
             except (ValueError, json.JSONDecodeError) as exc:
                 self._error(400, f"bad request: {exc}")
-            except Exception as exc:  # pragma: no cover - defensive
-                self._error(500, f"{type(exc).__name__}: {exc}")
+            except Exception:
+                log.exception("unhandled error on POST %s", path)
+                self._error(500, "internal server error")
 
         # -- slack ---------------------------------------------------------
         def _handle_slack(self) -> None:
-            raw = self._read_body().decode("utf-8")
+            # Fail closed: a Slack route without signature verification is an
+            # unauthenticated approval endpoint. Refuse to expose one.
+            if not slack_signing_secret:
+                self._error(503, "slack integration is not configured")
+                return
+
+            raw = self._read_body().decode("utf-8", errors="replace")
             content_type = self.headers.get("Content-Type", "")
 
-            if slack_signing_secret:
-                ok = tokens.verify_slack_signature(
-                    slack_signing_secret,
-                    self.headers.get("X-Slack-Request-Timestamp", "0"),
-                    raw,
-                    self.headers.get("X-Slack-Signature", ""),
-                )
-                if not ok:
-                    self._error(401, "invalid slack signature")
-                    return
+            ok = tokens.verify_slack_signature(
+                slack_signing_secret,
+                self.headers.get("X-Slack-Request-Timestamp", "0"),
+                raw,
+                self.headers.get("X-Slack-Signature", ""),
+            )
+            if not ok:
+                self._error(401, "invalid slack signature")
+                return
 
             if "application/x-www-form-urlencoded" in content_type:
                 form = parse_qs(raw)

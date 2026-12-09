@@ -58,6 +58,19 @@ def _validate(event: dict[str, Any]) -> tuple[str, dict[str, Any], dict[str, Any
     return str(contact_id), refund, customer
 
 
+def _approval_ttl(policy: dict[str, Any]) -> int:
+    """Approval lifetime is the escalation SLA, not an arbitrary day.
+
+    A refund approval that outlives the SLA is a stale authorization; the token
+    is only as safe as its window. Fall back to 24h for packs without an SLA.
+    """
+    try:
+        minutes = int(policy.get("escalation", {}).get("sla_minutes", 1440))
+    except (TypeError, ValueError):
+        minutes = 1440
+    return max(60, minutes * 60)
+
+
 def process(event: dict[str, Any], ctx: Context) -> dict[str, Any]:
     contact_id, refund, customer = _validate(event)
     refund.setdefault("contact_id", contact_id)
@@ -75,7 +88,9 @@ def process(event: dict[str, Any], ctx: Context) -> dict[str, Any]:
 
     approval = None
     if decision.decision == ESCALATE:
-        approval = new_approval(decision, contact_id, ctx.secret)
+        approval = new_approval(
+            decision, contact_id, ctx.secret, ttl=_approval_ttl(ctx.policy)
+        )
         approval = ctx.store.create_approval(approval)
         ctx.notifier.escalation(approval, slack.approval_blocks(approval))
 

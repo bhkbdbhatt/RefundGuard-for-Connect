@@ -7,6 +7,7 @@ that creates a queue.
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Any
 
@@ -102,5 +103,7 @@ def parse_action(payload: dict[str, Any]) -> tuple[str, str, str, str]:
         raise ValueError("malformed action value") from exc
 
     user = payload.get("user") or {}
-    actor = user.get("username") or user.get("name") or user.get("id") or "slack-user"
+    raw_actor = user.get("username") or user.get("name") or user.get("id") or "slack-user"
+    # The actor lands in the audit trail; do not let it carry control characters.
+    actor = re.sub(r"[\x00-\x1f\x7f]", "", str(raw_actor)).strip()[:64] or "slack-user"
     return approval_id, decision, token, actor

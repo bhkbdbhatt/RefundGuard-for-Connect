@@ -74,5 +74,62 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(json.loads(lines[0])["seq"], 1)
 
 
+class SignedHeadTests(unittest.TestCase):
+    def test_signed_head_detects_tail_truncation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "audit.jsonl")
+            log = AuditLog(path, secret="s3cret")
+            for n in range(3):
+                log.append("decision", {"n": n})
+            self.assertTrue(log.verify()[0])
+
+            with open(path, "r", encoding="utf-8") as fh:
+                lines = fh.readlines()
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.writelines(lines[:-1])
+
+            reopened = AuditLog(path, secret="s3cret")
+            ok, detail = reopened.verify()
+            self.assertFalse(ok)
+            self.assertIn("signed head", detail)
+
+    def test_signed_head_detects_forged_anchor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "audit.jsonl")
+            log = AuditLog(path, secret="s3cret")
+            log.append("decision", {"n": 1})
+            head = path + ".head"
+            with open(head, "r", encoding="utf-8") as fh:
+                anchor = json.load(fh)
+            anchor["seq"] = 99
+            with open(head, "w", encoding="utf-8") as fh:
+                json.dump(anchor, fh)
+
+            reopened = AuditLog(path, secret="s3cret")
+            ok, detail = reopened.verify()
+            self.assertFalse(ok)
+            self.assertIn("MAC", detail)
+            with self.assertRaises(RuntimeError):
+                reopened.append("decision", {"n": 2})
+
+    def test_unanchored_history_is_reported_and_then_anchored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "audit.jsonl")
+            old = AuditLog(path)  # no secret -> no signed head
+            old.append("decision", {"n": 1})
+
+            adopted = AuditLog(path, secret="s3cret")
+            ok, detail = adopted.verify()
+            self.assertTrue(ok, detail)
+            self.assertIn("no signed head", detail)
+
+            adopted.append("decision", {"n": 2})
+            ok, detail = adopted.verify()
+            self.assertTrue(ok, detail)
+            self.assertIn("chain intact", detail)
+
+            self.assertTrue(os.path.exists(path + ".head"))
+
+
 if __name__ == "__main__":
     unittest.main()

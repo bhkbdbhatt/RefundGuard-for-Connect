@@ -12,7 +12,7 @@ piece to AWS and names the one interface you must implement before a real deploy
 |---|---|
 | `intercept.process` | Lambda invoked synchronously from the Amazon Connect flow, immediately before the refund API call |
 | `MemoryStore` | DynamoDB single table (schema below) |
-| `AuditLog` (JSONL) | DynamoDB append + periodic export to S3 with Object Lock (WORM) for retention |
+| `AuditLog` (JSONL) | DynamoDB append + periodic export to S3 with Object Lock (WORM) for retention. The local signed head (`<path>.head`) maps to shipping `AUDIT/HEAD` to WORM storage on a schedule. |
 | `LogNotifier` | EventBridge rule → Lambda → Slack / Teams webhook, or Amazon Connect Cases |
 | `tokens` secret | Secrets Manager (never an env var in production) |
 | `server.py` routes | API Gateway (HTTP API) for Slack interactivity only |
@@ -62,7 +62,7 @@ Three details that are easy to get wrong:
 - `counts()` must compute `pending` from **unexpired** approvals so the queue and
   the metric agree, and report expired ones separately (`expired`).
 
-### Hash-chain concurrency
+### Hash-chain concurrency and the signed head
 
 The chain head is a single item, so appends serialize on it:
 
@@ -75,6 +75,24 @@ The chain head is a single item, so appends serialize on it:
 This is correct but contended under high write rates. If refund volume is high, batch
 audit appends per contact or shard the chain and cross-link shard heads. Do not shard
 until you have measured — a chain with one head is much easier to explain to an auditor.
+
+A hash chain alone cannot detect deleted *suffix* records: the remaining prefix is
+still internally consistent. The local `AuditLog` therefore keeps an HMAC-signed head
+(`<path>.head`) and refuses to append when the log does not match it. Port that idea:
+write the head to WORM storage (S3 Object Lock, or a separate account) on a schedule,
+and alert on any verification mismatch. Same-disk anchors are tamper-evident, not
+tamper-proof.
+
+### Approval lifetime
+
+Approval tokens expire at the policy pack's `escalation.sla_minutes`, not a fixed day.
+A refund authorization that outlives the SLA is a stale authorization. Keep the same
+rule in the deployed resolver and show the countdown in the approval UI.
+
+Bind the token to the **approval id**, not the refund request id, and do not store the
+token in the audit item. If the resolution worker needs the capability after a restart,
+recompute it from `(approval_id, expires_at, secret)`. An audit export should never
+grant the ability to approve a refund.
 
 ## Fail-closed, explicitly
 
@@ -94,6 +112,9 @@ Ship fail-closed. Say so out loud in the sales call. It is a feature.
 ## Slack
 
 - Create the app, enable Interactivity, point the request URL at API Gateway.
+- Set `REFUNDGUARD_SLACK_SIGNING_SECRET` (preferred) or pass
+  `--slack-signing-secret`. **The route is disabled (`503`) when it is unset** — an
+  unverified approval endpoint is worse than no endpoint.
 - Verify `X-Slack-Signature` on every request (`tokens.verify_slack_signature`).
 - 3-second ack: respond 200 immediately, do the resolve asynchronously if it is slow.
 - Button value carries `approval_id|token`. Tokens expire; a stale click returns 403

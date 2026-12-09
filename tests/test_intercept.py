@@ -1,5 +1,6 @@
 import os
 import tempfile
+import time
 import unittest
 
 from refundguard.audit import AuditLog
@@ -48,6 +49,14 @@ class InterceptTests(unittest.TestCase):
         self.assertEqual(len(ctx.store.list_pending()), 1)
         self.assertEqual(len(ctx.notifier.sent), 1)
         self.assertIn("blocks", result["escalation"])
+
+    def test_approval_expiry_follows_escalation_sla(self):
+        ctx = build_ctx()
+        before = int(time.time())
+        result = process(event(tenure_days=5), ctx)
+        ttl = result["approval"]["expires_at"] - before
+        self.assertLessEqual(ttl, POLICY["escalation"]["sla_minutes"] * 60 + 2)
+        self.assertGreater(ttl, 0)
 
     def test_deny_returns_block(self):
         ctx = build_ctx()

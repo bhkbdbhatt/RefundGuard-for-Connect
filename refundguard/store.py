@@ -64,6 +64,17 @@ class Approval:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+    def to_audit_dict(self) -> dict[str, Any]:
+        """Audit-safe view: the token is a bearer capability, never evidence.
+
+        Exporting the audit log must not hand a reader the ability to approve a
+        pending refund. Tokens are recomputed from (approval_id, expiry, secret)
+        when state is rebuilt, so nothing is lost by omitting them here.
+        """
+        data = asdict(self)
+        data.pop("token", None)
+        return data
+
     @staticmethod
     def from_dict(data: dict[str, Any]) -> "Approval":
         fields = {f for f in Approval.__dataclass_fields__}
@@ -77,8 +88,9 @@ def new_approval(
     ttl: int = 86_400,
 ) -> Approval:
     expires_at = int(time.time() + ttl)
+    approval_id = uuid.uuid4().hex
     return Approval(
-        approval_id=uuid.uuid4().hex,
+        approval_id=approval_id,
         request_id=str(decision.request.get("request_id")),
         contact_id=contact_id,
         decision_id=decision.decision_id,
@@ -92,7 +104,9 @@ def new_approval(
         reasons=decision.reasons,
         required_role=decision.required_role or "supervisor",
         created_at=decision.created_at,
-        token=tokens.sign_token(secret, str(decision.request.get("request_id")), expires_at),
+        # Bound to the approval, not the refund request: a token for one approval
+        # must not authorize another that happens to share a request id.
+        token=tokens.sign_token(secret, approval_id, expires_at),
         expires_at=expires_at,
         risk_multiplier=decision.risk_multiplier,
         risk_factors=list(decision.risk_factors),
@@ -139,9 +153,18 @@ class MemoryStore:
                     }
                 )
             elif type_ == "approval_requested":
+                data = dict(payload)
                 try:
-                    approval = Approval.from_dict(payload)
-                except TypeError:
+                    # Old records may carry a token signed over the request id;
+                    # recompute the capability from the approval id so the scheme
+                    # is consistent and no bearer token is trusted from disk.
+                    data["token"] = tokens.sign_token(
+                        self.secret,
+                        str(data["approval_id"]),
+                        int(data["expires_at"]),
+                    )
+                    approval = Approval.from_dict(data)
+                except (KeyError, TypeError, ValueError):
                     continue
                 self._approvals[approval.approval_id] = approval
                 self._by_key[approval.idempotency_key] = approval.approval_id
@@ -211,7 +234,7 @@ class MemoryStore:
                 return self._approvals[existing_id]
             self._approvals[approval.approval_id] = approval
             self._by_key[approval.idempotency_key] = approval.approval_id
-            self.audit.append("approval_requested", approval.to_dict())
+            self.audit.append("approval_requested", approval.to_audit_dict())
             return approval
 
     def get_approval(self, approval_id: str) -> Approval | None:
@@ -252,7 +275,7 @@ class MemoryStore:
                     f"approval {approval_id} already {approval.status}"
                 )
             if not tokens.verify_token(
-                self.secret, approval.request_id, token, now=now
+                self.secret, approval.approval_id, token, now=now
             ):
                 raise Unauthorized("invalid or expired approval token")
             approval.status = decision

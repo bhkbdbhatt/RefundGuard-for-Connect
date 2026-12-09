@@ -104,6 +104,26 @@ class ApprovalStoreTests(unittest.TestCase):
         self.assertIsInstance(self.approval.risk_multiplier, float)
         self.assertIsInstance(self.approval.risk_factors, list)
 
+    def test_token_is_bound_to_one_approval(self):
+        other_decision = evaluate(
+            POLICY, refund(amount_cents=30000, request_id="r2"), customer()
+        )
+        other = self.store.create_approval(
+            new_approval(other_decision, "cus-1", SECRET)
+        )
+        with self.assertRaises(Unauthorized):
+            self.store.resolve(
+                other.approval_id, "APPROVED", "sup-1", self.approval.token
+            )
+        self.assertEqual(self.store.get_approval(other.approval_id).status, PENDING)
+
+    def test_audit_never_stores_approval_tokens(self):
+        records = [
+            r for r in self.store.audit.records() if r["type"] == "approval_requested"
+        ]
+        self.assertTrue(records)
+        self.assertNotIn("token", records[0]["payload"])
+
     def test_counts_exclude_expired_from_pending(self):
         self.store.create_approval(new_approval(self.decision, "cus-2", SECRET, ttl=-5))
         self.assertEqual(len(self.store.list_pending()), 1)

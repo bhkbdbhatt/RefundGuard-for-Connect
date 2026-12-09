@@ -1,7 +1,8 @@
 """Approval tokens and the approval lifecycle.
 
 An approval action must be:
-  * unforgeable  -> HMAC over (request_id, expiry) with a server-side secret
+  * unforgeable  -> HMAC over (approval_id, expiry) with a server-side secret
+  * scoped       -> the token names one approval, not "any request with this id"
   * expiring     -> short window, because a stale refund approval is a liability
   * single-use   -> resolving twice is an error, not a no-op
 """
@@ -14,14 +15,15 @@ import time
 from typing import Any
 
 
-def sign_token(secret: str, request_id: str, expires_at: int | None = None, ttl: int = 86_400) -> str:
+def sign_token(secret: str, subject: str, expires_at: int | None = None, ttl: int = 86_400) -> str:
+    """Sign a capability for `subject` (an approval id) until `expires_at`."""
     expiry = int(expires_at if expires_at is not None else time.time() + ttl)
-    message = f"{request_id}:{expiry}".encode("utf-8")
+    message = f"{subject}:{expiry}".encode("utf-8")
     signature = hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
     return f"{expiry}.{signature}"
 
 
-def verify_token(secret: str, request_id: str, token: str, now: int | None = None) -> bool:
+def verify_token(secret: str, subject: str, token: str, now: int | None = None) -> bool:
     try:
         expiry_part, signature = token.split(".", 1)
         expiry = int(expiry_part)
@@ -32,7 +34,7 @@ def verify_token(secret: str, request_id: str, token: str, now: int | None = Non
     if expiry < current:
         return False
 
-    message = f"{request_id}:{expiry}".encode("utf-8")
+    message = f"{subject}:{expiry}".encode("utf-8")
     expected = hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
     return hmac.compare_digest(signature, expected)
 
@@ -59,5 +61,5 @@ def verify_slack_signature(
         return False
 
 
-def authorizes(secret: str, request_id: str, token: str, now: int | None = None) -> bool:
-    return verify_token(secret, request_id, token, now=now)
+def authorizes(secret: str, subject: str, token: str, now: int | None = None) -> bool:
+    return verify_token(secret, subject, token, now=now)

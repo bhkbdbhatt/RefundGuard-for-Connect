@@ -25,7 +25,7 @@ def load_scenarios(path: Path) -> list[dict]:
 def build_context(policy_path: str, audit_path: str, secret: str) -> Context:
     Path(audit_path).parent.mkdir(parents=True, exist_ok=True)
     policy = load_policy(policy_path)
-    audit = AuditLog(audit_path)
+    audit = AuditLog(audit_path, secret=secret)
     store = MemoryStore(audit, secret)
     return Context(policy=policy, store=store, secret=secret, notifier=LogNotifier(), audit=audit)
 
@@ -80,7 +80,7 @@ def cmd_verify(args) -> int:
     if not Path(args.audit).exists():
         print(f"no audit file at {args.audit}")
         return 2
-    audit = AuditLog(args.audit)
+    audit = AuditLog(args.audit, secret=args.secret)
     ok, detail = audit.verify()
     print(detail)
     return 0 if ok else 1
@@ -109,7 +109,12 @@ def main(argv: list[str] | None = None) -> int:
 
     p_serve = sub.add_parser("serve", help="start the local demo server")
     p_serve.add_argument("--port", type=int, default=8765)
-    p_serve.add_argument("--slack-signing-secret", default=None)
+    p_serve.add_argument(
+        "--slack-signing-secret",
+        default=os.environ.get("REFUNDGUARD_SLACK_SIGNING_SECRET"),
+        help="Slack signing secret (or set REFUNDGUARD_SLACK_SIGNING_SECRET); "
+        "/slack/actions is disabled when unset",
+    )
     p_serve.set_defaults(func=cmd_serve)
 
     p_verify = sub.add_parser("verify", help="verify an audit log hash chain")
